@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod canvas;
 mod hotkeys;
 mod look;
@@ -30,6 +31,8 @@ fn main() -> eframe::Result {
         })
     });
 
+    let at_login = args.iter().any(|a| a == autostart::ARG);
+
     let mut viewport = ViewportBuilder::default()
         .with_title(app::TITLE)
         .with_app_id("screenshot")
@@ -37,6 +40,9 @@ fn main() -> eframe::Result {
         .with_inner_size(vec2(1240.0, 800.0))
         .with_min_inner_size(vec2(1060.0, 620.0));
     let mut options = eframe::NativeOptions { centered: true, ..Default::default() };
+    if at_login {
+        viewport = viewport.with_active(false);
+    }
     if shot.is_some() {
         viewport = viewport.with_active(false);
         #[cfg(target_os = "windows")]
@@ -57,7 +63,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let dir = if shot.is_some() { None } else { store::default_dir() };
-            let a = app::App::new(&cc.egui_ctx, app::Options { dir, system: shot.is_none() });
+            let a = app::App::new(&cc.egui_ctx, app::Options { dir, system: shot.is_none(), at_login });
             Ok(match shot {
                 Some(path) => Box::new(shot::ShotRun::new(a, path)) as Box<dyn eframe::App>,
                 None => Box::new(a),

@@ -382,6 +382,13 @@ mod mac {
             .is_ok_and(|o| o.status.success())
     }
 
+    pub const REVEAL: &str = "Im Finder anzeigen";
+
+    /// Opens the folder a file is in, with the file selected.
+    pub fn reveal(path: &std::path::Path) -> bool {
+        std::process::Command::new("/usr/bin/open").arg("-R").arg(path).output().is_ok_and(|o| o.status.success())
+    }
+
     pub fn play_sound() {
         if let Some(s) = NSSound::soundNamed(&NSString::from_str("Pop")) {
             s.play();
@@ -480,6 +487,19 @@ mod other {
     }
     pub fn open_in(program: &str, path: &std::path::Path) -> bool {
         std::process::Command::new(program).arg(path).spawn().is_ok()
+    }
+    pub const REVEAL: &str = if cfg!(windows) { "Im Explorer anzeigen" } else { "Im Ordner anzeigen" };
+    /// Opens the folder a file is in, with the file selected where the system can.
+    pub fn reveal(path: &std::path::Path) -> bool {
+        if cfg!(windows) {
+            let mut select = std::ffi::OsString::from("/select,");
+            select.push(path);
+            // Explorer reports failure even when it worked, so only starting counts.
+            std::process::Command::new("explorer").arg(select).spawn().is_ok()
+        } else {
+            let dir = path.parent().unwrap_or(path);
+            std::process::Command::new("xdg-open").arg(dir).spawn().is_ok()
+        }
     }
     pub fn play_sound() {}
 }

@@ -21,7 +21,7 @@ fn window(dir: Option<std::path::PathBuf>) -> Harness<'static, Option<App>> {
         .build_ui_state(
             move |ui, app: &mut Option<App>| {
                 if std::mem::take(&mut first) {
-                    *app = Some(App::new(ui.ctx(), Options { dir: dir.clone(), system: false }));
+                    *app = Some(App::new(ui.ctx(), Options { dir: dir.clone(), system: false, at_login: false }));
                     return;
                 }
                 app.as_mut().unwrap().window(ui);
@@ -491,6 +491,165 @@ fn menu_bar_symbol() {
     }
     let _ = std::fs::create_dir_all("shots");
     bar.save("shots/menubar.png").unwrap();
+}
+
+/// The start entry is written for this copy, read back and removed, in a folder of its own.
+#[test]
+fn start_at_login_entry() {
+    use crate::autostart::{entry_text, write_entry, ARG};
+    let dir = temp("anmelden");
+    let file = dir.join("LaunchAgents").join("eintrag");
+    let exe = std::path::Path::new("/Programme/Mein & Dein/Screenshot");
+    write_entry(&file, Some(exe)).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(text, entry_text(exe));
+    assert!(text.contains(ARG));
+    if cfg!(target_os = "macos") {
+        assert!(text.contains("<string>/Programme/Mein &amp; Dein/Screenshot</string>"), "{text}");
+        assert!(text.contains("<key>RunAtLoad</key>\n\t<true/>"));
+        let lint = std::process::Command::new("plutil").arg("-lint").arg(&file).output().unwrap();
+        assert!(lint.status.success(), "{}", String::from_utf8_lossy(&lint.stdout));
+    }
+    write_entry(&file, None).unwrap();
+    assert!(!file.exists());
+    // Turning it off twice is fine.
+    write_entry(&file, None).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn filter_by_age_and_tag() {
+    use crate::store::{shown, Period, Settings, Shot, ViewMode};
+    let shot = |id: &str, created: &str, tags: &[&str]| Shot {
+        id: id.into(),
+        created: created.into(),
+        what: "Test".into(),
+        size: [10, 10],
+        scale: 1.0,
+        marks: vec![],
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+    };
+    let shots = [
+        shot("a", "2026-12-23 09:00:00", &["Kunde"]),
+        shot("b", "2026-12-20 09:00:00", &["Kunde", "Alt"]),
+        shot("c", "2026-12-01 09:00:00", &[]),
+        shot("d", "2025-06-01 09:00:00", &["Alt"]),
+    ];
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 23).unwrap().and_hms_opt(12, 0, 0).unwrap();
+    let mut s = Settings { tags: vec!["Kunde".into()], ..Default::default() };
+    let see = |s: &Settings| shown(&shots, s, now);
+    assert_eq!(see(&s), [0, 1, 2, 3]);
+    for (p, want) in [(Period::Day, vec![0]), (Period::Week, vec![0, 1]), (Period::Month, vec![0, 1, 2]), (Period::All, vec![0, 1, 2, 3])] {
+        s.period = p;
+        assert_eq!(see(&s), want, "{p:?}");
+    }
+    s.view_mode = ViewMode::Tags;
+    assert!(see(&s).is_empty(), "no tag chosen");
+    s.chosen_tag = Some("Kunde".into());
+    assert_eq!(see(&s), [0, 1]);
+    s.view_mode = ViewMode::Thumbnails;
+    s.period = Period::Day;
+    assert_eq!(see(&s), [0]);
+    // "Alt" is still on two pictures but no longer on the list, so it finds nothing.
+    s.period = Period::All;
+    s.chosen_tag = Some("Alt".into());
+    assert!(see(&s).is_empty());
+}
+
+#[test]
+fn tags_are_dragged_onto_pictures_and_filter_the_strip() {
+    use crate::store::ViewMode;
+    let dir = temp("tags");
+    let (first, second);
+    {
+        let mut h = two_captures(&dir);
+        let app = h.state_mut().as_mut().unwrap();
+        (first, second) = (app.shots[1].id.clone(), app.shots[0].id.clone());
+        for n in 1..=16 {
+            let r = app.add_tag(&format!("T{n}"));
+            assert_eq!(r.is_ok(), n <= 15, "{n}");
+        }
+        assert!(app.add_tag("t3").is_err(), "the same name twice");
+        for n in 3..=15 {
+            app.remove_tag(&format!("T{n}"));
+        }
+        app.add_tag("Kunde").unwrap();
+        h.run_steps(3);
+        save(&mut h, "tags");
+
+        // Onto the open picture in the middle, and onto the other one in the strip.
+        let chip = h.get_by_label("Kunde").rect().center();
+        drag(&mut h, chip, pos2(500.0, 350.0));
+        let chip = h.get_by_label("T1").rect().center();
+        drag(&mut h, chip, pos2(222.0, 725.0));
+        let chip = h.get_by_label("T2").rect().center();
+        drag(&mut h, chip, pos2(222.0, 725.0));
+        let app = h.state().as_ref().unwrap();
+        let tags = |id: &str| app.shots.iter().find(|s| s.id == id).unwrap().tags.clone();
+        assert_eq!(tags(&second), ["Kunde"]);
+        assert_eq!(tags(&first), ["T1", "T2"]);
+        assert_eq!(app.doc.id, second, "dragging a tag opens nothing");
+
+        // Clicking a tag shows only its pictures.
+        h.get_by_label("T1").click();
+        h.run_steps(3);
+        let app = h.state().as_ref().unwrap();
+        assert_eq!(app.settings.view_mode, ViewMode::Tags);
+        assert_eq!(app.shown(), [1]);
+        save(&mut h, "tag-filter");
+        h.get_by_label("Thumbnails").click();
+        h.run_steps(3);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        h.run_steps(3);
+        save(&mut h, "thumbnails");
+        let label = format!("Vorschau {}", h.state().as_ref().unwrap().shots[1].created);
+        h.get_by_label(&label).click();
+        h.run_steps(3);
+        let app = h.state_mut().as_mut().unwrap();
+        assert_eq!((app.doc.id.clone(), app.settings.view_mode), (first.clone(), ViewMode::Tags));
+        // A deleted tag stays on the picture but finds nothing any more.
+        app.remove_tag("T2");
+        app.settings.chosen_tag = Some("T2".into());
+        assert!(app.shown().is_empty());
+        app.settings.chosen_tag = Some("T1".into());
+        h.run_steps(4);
+    }
+    // Everything survives a restart.
+    let h = window(Some(dir.clone()));
+    let app = h.state().as_ref().unwrap();
+    assert_eq!(app.settings.tags, ["T1", "Kunde"]);
+    assert_eq!(app.settings.view_mode, ViewMode::Tags);
+    assert_eq!(app.shots.iter().find(|s| s.id == first).unwrap().tags, ["T1", "T2"]);
+    drop(h);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The way a person makes a tag: click "+", type, press Enter. Esc or an empty name makes none.
+#[test]
+fn a_tag_is_made_by_typing() {
+    let mut h = window(None);
+    for (name, key, made) in [("Rechnung", Key::Enter, true), ("Weg", Key::Escape, false), ("", Key::Enter, false)] {
+        h.get_by_label("Neues Tag").click();
+        h.run_steps(4);
+        assert!(h.state().as_ref().unwrap().new_tag.is_some(), "the field stays open after the click");
+        if !name.is_empty() {
+            h.event(Event::Text(name.into()));
+            h.run_steps(2);
+        }
+        h.key_press(key);
+        h.run_steps(3);
+        let app = h.state().as_ref().unwrap();
+        assert!(app.new_tag.is_none());
+        assert_eq!(app.settings.tags.iter().any(|t| t == name), made, "{name:?}");
+    }
+    assert_eq!(h.state().as_ref().unwrap().settings.tags, ["Rechnung"]);
+    // Clicking somewhere else keeps what was typed.
+    h.get_by_label("Neues Tag").click();
+    h.run_steps(4);
+    h.event(Event::Text("Kunde".into()));
+    h.run_steps(2);
+    click(&mut h, pos2(1100.0, 760.0));
+    assert_eq!(h.state().as_ref().unwrap().settings.tags, ["Rechnung", "Kunde"]);
 }
 
 #[test]

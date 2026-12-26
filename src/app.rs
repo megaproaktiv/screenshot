@@ -6,7 +6,7 @@ use crate::look::{self, button, icon_button, named, note, segments, swatches, ti
 use crate::model::{ArrowStyle, BlurStyle, Doc, Mark, TextFill};
 use crate::overlay::{Frozen, Mode, Outcome, Picker};
 use crate::platform;
-use crate::store::{encode_png, Region, Settings, Shot, Store};
+use crate::store::{encode_png, Period, Region, Settings, Shot, Store, ViewMode, MAX_TAGS};
 use crate::{render, sample};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, DragValue, FontId, Frame, Key, Margin, Modifiers, Pos2, Rect, RichText, Sense,
@@ -27,10 +27,17 @@ pub struct Options {
     pub dir: Option<PathBuf>,
     /// Global shortcuts and the menu bar icons.
     pub system: bool,
+    /// Started by the system at login: wait in the menu bar instead of showing the window.
+    pub at_login: bool,
 }
+
+/// A tag being carried from the list on the right to a picture.
+pub struct TagDrag(pub String);
 
 pub struct App {
     pub settings: Settings,
+    /// The name of a tag being typed, while it is.
+    pub new_tag: Option<String>,
     pub store: Store,
     pub shots: Vec<Shot>,
     thumbs: HashMap<String, TextureHandle>,
@@ -44,6 +51,10 @@ pub struct App {
     /// Since when the menu bar icons are waiting: made before macOS has finished starting the
     /// program, they end up in any order.
     tray_soon: Option<(Instant, Sender<Action>)>,
+    /// Hide the window as soon as the menu bar symbol is there.
+    start_hidden: bool,
+    /// Whether the system starts the program at login; read from the system, not from the settings.
+    pub at_login_on: bool,
     pub picker: Option<Picker>,
     toast: Option<(String, Instant)>,
     pub show_settings: bool,
@@ -90,10 +101,12 @@ impl App {
             h.apply(&settings.hotkeys);
             hotkeys = Some(h);
             tray_soon = Some((Instant::now(), tx));
+            crate::autostart::follow_this_copy();
             let _ = std::fs::remove_dir_all(share_dir());
         }
         let mut app = Self {
             settings,
+            new_tag: None,
             store,
             shots,
             thumbs: HashMap::new(),
@@ -105,6 +118,8 @@ impl App {
             hotkeys,
             tray: None,
             tray_soon,
+            start_hidden: opts.system && opts.at_login,
+            at_login_on: opts.system && crate::autostart::is_on(),
             picker: None,
             toast: None,
             show_settings: false,
@@ -289,6 +304,7 @@ impl App {
             size: [img.width(), img.height()],
             scale: scale.max(0.5),
             marks: vec![],
+            tags: vec![],
         };
         let img = Arc::new(img);
         let copied = self.settings.copy && self.put_on_clipboard(&img);
@@ -523,9 +539,317 @@ impl App {
         }
     }
 
+    // ---- Tags and what is shown ----
+
+    /// Makes a new tag. Returns what went wrong, if anything.
+    pub fn add_tag(&mut self, name: &str) -> Result<(), String> {
+        let name: String = name.trim().chars().take(30).collect();
+        if name.is_empty() {
+            return Ok(());
+        }
+        if self.settings.tags.len() >= MAX_TAGS {
+            return Err(format!("Höchstens {MAX_TAGS} Tags. Lösche erst eins."));
+        }
+        if self.settings.tags.iter().any(|t| t.to_lowercase() == name.to_lowercase()) {
+            return Err(format!("„{name}“ gibt es schon."));
+        }
+        self.settings.tags.push(name);
+        self.settings_dirty = true;
+        Ok(())
+    }
+
+    /// Takes a tag off the list. Pictures keep it, but it can't be searched for any more.
+    pub fn remove_tag(&mut self, name: &str) {
+        self.settings.tags.retain(|t| t != name);
+        if self.settings.chosen_tag.as_deref() == Some(name) {
+            self.settings.chosen_tag = None;
+        }
+        self.settings_dirty = true;
+    }
+
+    pub fn give_tag(&mut self, id: &str, tag: &str) {
+        if id == SAMPLE_ID {
+            return self.say("Das Übungsbild lässt sich nicht taggen. Nimm erst etwas auf.");
+        }
+        let Some(s) = self.shots.iter_mut().find(|s| s.id == id) else { return };
+        if s.tags.iter().any(|t| t == tag) {
+            return self.say(format!("Das Bild hat „{tag}“ schon."));
+        }
+        s.tags.push(tag.to_owned());
+        let s = s.clone();
+        self.store.save_shot(&s);
+        self.say(format!("„{tag}“ vergeben"));
+    }
+
+    pub fn take_tag(&mut self, id: &str, tag: &str) {
+        let Some(s) = self.shots.iter_mut().find(|s| s.id == id) else { return };
+        s.tags.retain(|t| t != tag);
+        let s = s.clone();
+        self.store.save_shot(&s);
+    }
+
+    fn tags_of(&self, id: &str) -> Vec<String> {
+        self.shots.iter().find(|s| s.id == id).map(|s| s.tags.clone()).unwrap_or_default()
+    }
+
+    /// The captures shown at the bottom (and in the middle with previews), as places in `shots`.
+    pub fn shown(&self) -> Vec<usize> {
+        crate::store::shown(&self.shots, &self.settings, chrono::Local::now().naive_local())
+    }
+
+    pub fn set_view(&mut self, mode: ViewMode) {
+        self.settings.view_mode = mode;
+        if mode != ViewMode::All && self.settings.chosen_tag.as_ref().is_none_or(|t| !self.settings.tags.contains(t)) {
+            self.settings.chosen_tag = self.settings.tags.first().cloned();
+        }
+        self.settings_dirty = true;
+    }
+
+    fn reveal(&mut self, id: &str) {
+        self.keep_marks();
+        match self.store.file_of(id) {
+            Some(p) if platform::reveal(&p) => {}
+            Some(_) => self.say("Der Ordner lässt sich nicht öffnen."),
+            None => self.say("Für dieses Bild gibt es keine Datei."),
+        }
+    }
+
+    /// A tag let go over `rect` in this frame, if any.
+    fn dropped_tag(ctx: &egui::Context, rect: Rect) -> Option<String> {
+        let over = ctx.input(|i| i.pointer.primary_released() && i.pointer.latest_pos().is_some_and(|p| rect.contains(p)));
+        if over {
+            egui::DragAndDrop::take_payload::<TagDrag>(ctx).map(|t| t.0.clone())
+        } else {
+            None
+        }
+    }
+
+    /// A tag is being carried over `rect`.
+    fn tag_over(ctx: &egui::Context, rect: Rect) -> bool {
+        egui::DragAndDrop::has_payload_of_type::<TagDrag>(ctx) && ctx.pointer_latest_pos().is_some_and(|p| rect.contains(p))
+    }
+
+    fn tags(&mut self, ui: &mut Ui) {
+        let full = self.settings.tags.len() >= MAX_TAGS;
+        ui.horizontal(|ui| {
+            title(ui, "Tags");
+            note(ui, &format!("{} von {MAX_TAGS}", self.settings.tags.len()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let r = icon_button(ui, Icon::Plus, "Neues Tag", "", Kind::Plain, !full && self.new_tag.is_none());
+                if r.clicked() {
+                    self.new_tag = Some(String::new());
+                }
+            });
+        });
+        if let Some(text) = &mut self.new_tag {
+            // Read before the field, which takes Esc for itself.
+            let (enter, esc) = ui.input(|s| (s.key_pressed(Key::Enter), s.key_pressed(Key::Escape)));
+            let r = ui.add(egui::TextEdit::singleline(text).hint_text("Name des Tags").desired_width(f32::INFINITY));
+            let r = named(r, "Name des neuen Tags");
+            // Not `clicked_elsewhere`: the click on "+" that opened the field counts as one and
+            // closed it again at once. Losing the focus comes only from a later click.
+            let left = r.lost_focus();
+            if !r.has_focus() && !left {
+                r.request_focus();
+            }
+            if esc {
+                self.new_tag = None;
+            } else if enter || left {
+                let name = self.new_tag.take().unwrap_or_default();
+                if let Err(e) = self.add_tag(&name) {
+                    self.say(e);
+                }
+            }
+        }
+        if self.settings.tags.is_empty() {
+            note(ui, "Mit + ein Tag anlegen und dann auf das Bild ziehen.");
+            return;
+        }
+        let on_pic = self.tags_of(&self.doc.id);
+        let chosen = (self.settings.view_mode != ViewMode::All).then(|| self.settings.chosen_tag.clone()).flatten();
+        let (mut choose, mut delete, mut give, mut take) = (None, None, None, None);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for tag in &self.settings.tags {
+                let has = on_pic.contains(tag);
+                let on = chosen.as_ref() == Some(tag);
+                let ink = if on { look::ON_ACCENT } else { look::TEXT };
+                let g = ui.painter().layout_no_wrap(tag.clone(), FontId::proportional(12.5), ink);
+                let dot = if has { 12.0 } else { 0.0 };
+                let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 20.0 + dot, 26.0), Sense::click_and_drag());
+                let resp = named(resp, tag);
+                let fill = match (on, resp.hovered()) {
+                    (true, _) => look::ACCENT,
+                    (false, true) => look::HOVER,
+                    _ => look::RAISED,
+                };
+                ui.painter().rect_filled(rect, 13, fill);
+                if has {
+                    ui.painter().circle_filled(pos2(rect.min.x + 13.0, rect.center().y), 3.0, if on { look::ON_ACCENT } else { look::ACCENT });
+                }
+                ui.painter().galley(pos2(rect.min.x + 10.0 + dot, rect.center().y - g.size().y * 0.5), g, ink);
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    egui::DragAndDrop::set_payload(ui.ctx(), TagDrag(tag.clone()));
+                }
+                let resp = resp.on_hover_text("Anklicken zeigt die Bilder mit diesem Tag. Auf ein Bild ziehen vergibt es.");
+                if resp.clicked() {
+                    choose = Some(tag.clone());
+                }
+                resp.context_menu(|ui| {
+                    if has {
+                        if ui.button("Von diesem Bild entfernen").clicked() {
+                            take = Some(tag.clone());
+                            ui.close();
+                        }
+                    } else if ui.button("Diesem Bild geben").clicked() {
+                        give = Some(tag.clone());
+                        ui.close();
+                    }
+                    if ui.button("Tag löschen").clicked() {
+                        delete = Some(tag.clone());
+                        ui.close();
+                    }
+                });
+            }
+        });
+        // Tags of the open picture that are no longer on the list.
+        let old: Vec<&str> = on_pic.iter().filter(|t| !self.settings.tags.contains(t)).map(|t| t.as_str()).collect();
+        if !old.is_empty() {
+            note(ui, &format!("Alte Tags auf diesem Bild, nicht mehr suchbar: {}", old.join(", ")));
+        }
+        let id = self.doc.id.clone();
+        if let Some(t) = choose {
+            self.settings.chosen_tag = Some(t);
+            if self.settings.view_mode == ViewMode::All {
+                self.settings.view_mode = ViewMode::Tags;
+            }
+            self.settings_dirty = true;
+        }
+        if let Some(t) = give {
+            self.give_tag(&id, &t);
+        }
+        if let Some(t) = take {
+            self.take_tag(&id, &t);
+        }
+        if let Some(t) = delete {
+            self.remove_tag(&t);
+        }
+    }
+
+    fn view(&mut self, ui: &mut Ui) {
+        title(ui, "Anzeige");
+        let mut mode = self.settings.view_mode;
+        if segments(ui, &mut mode, &[(ViewMode::All, "Alles"), (ViewMode::Tags, "Tags"), (ViewMode::Thumbnails, "Thumbnails")]) {
+            self.set_view(mode);
+        }
+        let p = &mut self.settings.period;
+        if segments(ui, p, &[(Period::Day, "Tag"), (Period::Week, "Woche"), (Period::Month, "Monat"), (Period::All, "Alles")]) {
+            self.settings_dirty = true;
+        }
+        let n = self.shown().len();
+        let text = match (self.settings.view_mode, &self.settings.chosen_tag) {
+            (ViewMode::All, _) => format!("{n} von {} Aufnahmen unten in der Leiste.", self.shots.len()),
+            (_, Some(t)) if self.settings.tags.contains(t) => format!("{n} mit „{t}“ unten in der Leiste."),
+            _ => "Oben ein Tag anklicken.".to_owned(),
+        };
+        note(ui, &text);
+    }
+
+    /// The first 16 shown captures as previews, in place of the open picture.
+    fn grid(&mut self, ui: &mut Ui, area: Rect) {
+        let all = self.shown();
+        let list: Vec<usize> = all.iter().copied().take(16).collect();
+        let ctx = ui.ctx().clone();
+        if list.is_empty() {
+            let text = match &self.settings.chosen_tag {
+                Some(t) if self.settings.tags.contains(t) => format!("Keine Bilder mit „{t}“ in diesem Zeitraum."),
+                _ => "Rechts ein Tag anklicken, dann erscheinen hier seine Bilder.".to_owned(),
+            };
+            ui.painter().text(area.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), look::MUTED);
+            return;
+        }
+        let inner = area.shrink(20.0);
+        let cell = vec2(inner.width() / 4.0, (inner.height() - 40.0) / 4.0);
+        let (mut open, mut reveal, mut tagged) = (None, None, None);
+        for (k, &i) in list.iter().enumerate() {
+            let s = &self.shots[i];
+            let id = s.id.clone();
+            let label = format!("{}  {}", s.created.get(5..16).unwrap_or(""), s.what);
+            let r = Rect::from_min_size(inner.min + vec2(cell.x * (k % 4) as f32, cell.y * (k / 4) as f32), cell).shrink(6.0);
+            let resp = ui.interact(r, ui.scope_id().with(("kachel", &id)), Sense::click_and_drag());
+            let resp = named(resp, &format!("Vorschau {}", s.created));
+            let pic = Rect::from_min_max(r.min, pos2(r.max.x, r.max.y - 20.0));
+            self.draw_thumb(ui, pic, i, resp.hovered());
+            let at = pos2(r.min.x + 2.0, r.max.y - 8.0);
+            ui.painter().with_clip_rect(r).text(at, Align2::LEFT_CENTER, label, FontId::proportional(11.5), look::MUTED);
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                self.drag_out = Some(id.clone());
+            }
+            if let Some(t) = Self::dropped_tag(&ctx, r) {
+                tagged = Some((id.clone(), t));
+            }
+            resp.context_menu(|ui| {
+                if ui.button(platform::REVEAL).clicked() {
+                    reveal = Some(id.clone());
+                    ui.close();
+                }
+            });
+            if resp.clicked() {
+                open = Some(id);
+            }
+        }
+        let more = all.len().saturating_sub(16);
+        let foot = if more > 0 {
+            format!("Die ersten 16; {more} weitere unten in der Leiste. Anklicken öffnet das Bild.")
+        } else {
+            "Anklicken öffnet das Bild.".to_owned()
+        };
+        ui.painter().text(pos2(inner.center().x, inner.max.y - 14.0), Align2::CENTER_CENTER, foot, FontId::proportional(12.0), look::MUTED);
+        if let Some((id, t)) = tagged {
+            self.give_tag(&id, &t);
+        }
+        if let Some(id) = reveal {
+            self.reveal(&id);
+        }
+        if let Some(id) = open {
+            self.open(&id);
+            self.settings.view_mode = ViewMode::Tags;
+            self.settings_dirty = true;
+        }
+    }
+
+    /// A capture's preview, fitted into `pic`, with a frame when it is open, pointed at or a tag is
+    /// carried over it.
+    fn draw_thumb(&mut self, ui: &Ui, pic: Rect, i: usize, over: bool) {
+        let s = &self.shots[i];
+        let p = ui.painter();
+        p.rect_filled(pic, 6, look::BG);
+        if let Some(t) = self.thumbs.get(&s.id) {
+            let size = t.resolution_vec2();
+            let k = ((pic.width() - 8.0) / size.x).min((pic.height() - 8.0) / size.y).min(1.0);
+            let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            p.image(t.id(), Rect::from_center_size(pic.center(), size * k), uv, Color32::WHITE);
+        } else if self.asked.insert(s.id.clone()) {
+            self.store.want_thumb(&s.id);
+        }
+        let on = s.id == self.doc.id;
+        if Self::tag_over(ui.ctx(), pic.expand2(vec2(0.0, 10.0))) {
+            p.rect_stroke(pic, 6, Stroke::new(2.5, look::ACCENT), StrokeKind::Inside);
+        } else if on || over {
+            let st = if on { Stroke::new(2.0, look::ACCENT) } else { Stroke::new(1.0, look::MUTED) };
+            p.rect_stroke(pic, 6, st, StrokeKind::Inside);
+        }
+    }
+
     // ---- The window ----
 
     fn keyboard(&mut self, ctx: &egui::Context) {
+        // egui lets go of the field's focus on Esc before anything else sees the key, so the
+        // field for a new tag is closed here; otherwise its name would be kept.
+        if self.new_tag.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.new_tag = None;
+            return;
+        }
         if ctx.egui_wants_keyboard_input() || self.show_settings || self.picker.is_some() {
             return;
         }
@@ -940,40 +1264,49 @@ impl App {
             ui.centered_and_justified(|ui| note(ui, "Hier sammeln sich deine Aufnahmen. Oben siehst du ein Übungsbild."));
             return;
         }
-        let (mut open, mut discard) = (None, None);
+        let list = self.shown();
+        if list.is_empty() {
+            let text = match (self.settings.view_mode, &self.settings.chosen_tag) {
+                (ViewMode::All, _) => "Keine Aufnahmen in diesem Zeitraum. Rechts unter „Anzeige“ einen längeren wählen.".to_owned(),
+                (_, Some(t)) if self.settings.tags.contains(t) => format!("Keine Bilder mit „{t}“ in diesem Zeitraum."),
+                _ => "Rechts ein Tag anklicken, dann erscheinen hier seine Bilder.".to_owned(),
+            };
+            ui.centered_and_justified(|ui| note(ui, &text));
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let (mut open, mut discard, mut reveal, mut tagged) = (None, None, None, None);
         egui::ScrollArea::horizontal().auto_shrink(false).show_viewport(ui, |ui, view| {
             const W: f32 = 128.0;
             let step = W + 10.0;
             let h = ui.available_height().min(96.0);
-            let (all, _) = ui.allocate_exact_size(vec2(step * self.shots.len() as f32, h), Sense::hover());
+            let (all, _) = ui.allocate_exact_size(vec2(step * list.len() as f32, h), Sense::hover());
             // Only the previews in view are drawn and loaded.
             let first = (view.min.x / step).floor().max(0.0) as usize;
-            let last = ((view.max.x / step).ceil() as usize).min(self.shots.len());
-            for i in first..last {
-                let s = &self.shots[i];
-                let r = Rect::from_min_size(all.min + vec2(step * i as f32, 0.0), vec2(W, h));
-                let resp = ui.interact(r, ui.scope_id().with(&s.id), Sense::click_and_drag());
-                let resp = named(resp, &format!("Aufnahme {}", s.created));
+            let last = ((view.max.x / step).ceil() as usize).min(list.len());
+            for (k, &i) in list.iter().enumerate().take(last).skip(first) {
+                let r = Rect::from_min_size(all.min + vec2(step * k as f32, 0.0), vec2(W, h));
+                let id = self.shots[i].id.clone();
+                let resp = ui.interact(r, ui.scope_id().with(&id), Sense::click_and_drag());
+                let resp = named(resp, &format!("Aufnahme {}", self.shots[i].created));
                 if resp.drag_started_by(egui::PointerButton::Primary) {
-                    self.drag_out = Some(s.id.clone());
+                    self.drag_out = Some(id.clone());
                 }
+                if let Some(t) = Self::dropped_tag(&ctx, r) {
+                    tagged = Some((id.clone(), t));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button(platform::REVEAL).clicked() {
+                        reveal = Some(id.clone());
+                        ui.close();
+                    }
+                });
                 let pic = Rect::from_min_size(r.min, vec2(W, h - 20.0));
-                let p = ui.painter();
-                p.rect_filled(pic, 6, look::BG);
-                if let Some(t) = self.thumbs.get(&s.id) {
-                    let size = t.resolution_vec2();
-                    let k = ((pic.width() - 8.0) / size.x).min((pic.height() - 8.0) / size.y).min(1.0);
-                    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-                    p.image(t.id(), Rect::from_center_size(pic.center(), size * k), uv, Color32::WHITE);
-                } else if self.asked.insert(s.id.clone()) {
-                    self.store.want_thumb(&s.id);
-                }
-                let on = s.id == self.doc.id;
                 let over = ui.rect_contains_pointer(r);
-                if on || over {
-                    let st = if on { Stroke::new(2.0, look::ACCENT) } else { Stroke::new(1.0, look::MUTED) };
-                    p.rect_stroke(pic, 6, st, StrokeKind::Inside);
-                }
+                self.draw_thumb(ui, pic, i, over);
+                let s = &self.shots[i];
+                let on = s.id == self.doc.id;
+                let p = ui.painter();
                 let time = s.created.get(11..16).unwrap_or("");
                 let mut what: String = s.what.chars().take(13).collect();
                 if s.what.chars().count() > 13 {
@@ -996,10 +1329,20 @@ impl App {
                 }
             }
         });
+        if let Some((id, t)) = tagged {
+            self.give_tag(&id, &t);
+        }
+        if let Some(id) = reveal {
+            self.reveal(&id);
+        }
         if let Some(id) = discard {
             self.discard(&id);
         } else if let Some(id) = open {
             self.open(&id);
+            if self.settings.view_mode == ViewMode::Thumbnails {
+                self.settings.view_mode = ViewMode::Tags;
+                self.settings_dirty = true;
+            }
         }
     }
 
@@ -1087,6 +1430,14 @@ impl App {
             title(ui, "Im Hintergrund");
             ui.checkbox(&mut s.keep_running, "Weiterlaufen, wenn das Fenster geschlossen wird");
             note(ui, "Beenden geht dann über das Symbol in der Menüleiste oder mit ⌘Q.");
+            let mut on = self.at_login_on;
+            if ui.checkbox(&mut on, "Beim Anmelden starten (Load on Startup)").changed() {
+                match crate::autostart::set(on) {
+                    Ok(()) => self.at_login_on = crate::autostart::is_on(),
+                    Err(e) => self.say(format!("Das hat nicht geklappt: {e}")),
+                }
+            }
+            note(ui, "Screenshot startet dann nach dem Anmelden von selbst und wartet still in der Menüleiste.");
             });
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| close = ui.button("Fertig").clicked());
@@ -1115,7 +1466,14 @@ impl App {
         }
     }
 
-    fn canvas_extras(&mut self, ui: &mut Ui, area: Rect) {
+    fn canvas_extras(&mut self, ui: &mut Ui, area: Rect, grid: bool) {
+        if !grid {
+            self.zoom_and_chip(ui, area);
+        }
+        self.notices(ui, area);
+    }
+
+    fn zoom_and_chip(&mut self, ui: &mut Ui, area: Rect) {
         // Zoom, bottom right.
         let r = Rect::from_min_size(area.right_bottom() - vec2(212.0, 46.0), vec2(200.0, 34.0));
         ui.painter().rect_filled(r, 8, look::PANEL);
@@ -1151,7 +1509,9 @@ impl App {
                 self.say("Von hier in einen Finder-Ordner oder auf den Schreibtisch ziehen.");
             }
         }
+    }
 
+    fn notices(&mut self, ui: &mut Ui, area: Rect) {
         if self.no_access {
             let r = Rect::from_center_size(area.center(), vec2(440.0, 190.0));
             ui.painter().rect_filled(r, 12, look::PANEL);
@@ -1199,13 +1559,43 @@ impl App {
                 ui.separator();
                 ui.add_space(4.0);
                 self.regions(ui);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                self.tags(ui);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                self.view(ui);
             });
         });
+        let grid = self.settings.view_mode == ViewMode::Thumbnails;
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let area = ui.available_rect_before_wrap();
-            self.canvas.show(ui, &mut self.doc, self.tool, &self.settings.look);
-            self.canvas_extras(ui, area);
+            if grid {
+                ui.painter().rect_filled(area, 0, look::BG);
+                self.grid(ui, area);
+            } else {
+                self.canvas.show(ui, &mut self.doc, self.tool, &self.settings.look);
+                if Self::tag_over(&ctx, area) {
+                    ui.painter().rect_stroke(area.shrink(3.0), 8, Stroke::new(3.0, look::ACCENT), StrokeKind::Inside);
+                }
+                if let Some(t) = Self::dropped_tag(&ctx, area) {
+                    let id = self.doc.id.clone();
+                    self.give_tag(&id, &t);
+                }
+            }
+            self.canvas_extras(ui, area, grid);
         });
+        // The tag being carried follows the pointer.
+        if let (Some(t), Some(at)) = (egui::DragAndDrop::payload::<TagDrag>(&ctx), ctx.pointer_latest_pos()) {
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("getragenes-tag")));
+            let g = p.layout_no_wrap(t.0.clone(), FontId::proportional(12.5), look::ON_ACCENT);
+            let r = Rect::from_min_size(at + vec2(10.0, 8.0), g.size() + vec2(20.0, 10.0));
+            p.rect_filled(r, 13, look::ACCENT);
+            p.galley(r.center() - g.size() * 0.5, g, look::ON_ACCENT);
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
         self.settings_window(&ctx);
 
         let held = ctx.input(|i| i.pointer.any_down());
@@ -1273,6 +1663,10 @@ impl eframe::App for App {
             let left = Duration::from_millis(500).saturating_sub(since.elapsed());
             if left.is_zero() {
                 self.tray = Tray::new(tx, ctx.clone(), &self.settings.hotkeys);
+                // Only with the symbol there is a way back to the window.
+                if std::mem::take(&mut self.start_hidden) && self.tray.is_some() && !self.no_access {
+                    platform::hide_app();
+                }
             } else {
                 self.tray_soon = Some((since, tx));
                 ctx.request_repaint_after(left);

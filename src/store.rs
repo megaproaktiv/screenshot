@@ -62,6 +62,11 @@ pub struct Settings {
     /// The program pictures are handed to for further editing: a name or where it is.
     pub program: String,
     pub look: Look,
+    /// At most `MAX_TAGS`, in the order they were made.
+    pub tags: Vec<String>,
+    pub chosen_tag: Option<String>,
+    pub view_mode: ViewMode,
+    pub period: Period,
 }
 
 impl Default for Settings {
@@ -77,6 +82,10 @@ impl Default for Settings {
             region_opens_editor: false,
             program: "PhotoCraft".into(),
             look: Look::default(),
+            tags: vec![],
+            chosen_tag: None,
+            view_mode: ViewMode::All,
+            period: Period::All,
         }
     }
 }
@@ -90,6 +99,72 @@ pub struct Shot {
     pub size: [u32; 2],
     pub scale: f32,
     pub marks: Vec<Mark>,
+    /// May still hold tags that were deleted from the list since; those are no longer searchable.
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl Shot {
+    /// When it was taken, read from `created`.
+    pub fn when(&self) -> Option<chrono::NaiveDateTime> {
+        let c = &self.created;
+        let n = |r: std::ops::Range<usize>| c.get(r)?.parse::<u32>().ok();
+        chrono::NaiveDate::from_ymd_opt(n(0..4)? as i32, n(5..7)?, n(8..10)?)?.and_hms_opt(n(11..13)?, n(14..16)?, n(17..19)?)
+    }
+}
+
+pub const MAX_TAGS: usize = 15;
+
+/// What the strip at the bottom shows.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub enum ViewMode {
+    #[default]
+    All,
+    /// Only the pictures with the chosen tag.
+    Tags,
+    /// As `Tags`, and the first 16 of them as previews in the middle.
+    Thumbnails,
+}
+
+/// How old the pictures shown may be.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub enum Period {
+    Day,
+    Week,
+    Month,
+    #[default]
+    All,
+}
+
+impl Period {
+    fn days(self) -> Option<i64> {
+        match self {
+            Period::Day => Some(1),
+            Period::Week => Some(7),
+            Period::Month => Some(30),
+            Period::All => None,
+        }
+    }
+}
+
+/// Which of the captures are shown, as places in `shots`, newest first like `shots` itself.
+pub fn shown(shots: &[Shot], s: &Settings, now: chrono::NaiveDateTime) -> Vec<usize> {
+    let since = s.period.days().map(|d| now - chrono::TimeDelta::days(d));
+    // A tag that was deleted can't be chosen any more.
+    let tag = s.chosen_tag.as_ref().filter(|t| s.tags.contains(t));
+    shots
+        .iter()
+        .enumerate()
+        .filter(|(_, sh)| match (since, sh.when()) {
+            (Some(since), Some(w)) => w >= since,
+            _ => true,
+        })
+        .filter(|(_, sh)| match s.view_mode {
+            ViewMode::All => true,
+            ViewMode::Tags | ViewMode::Thumbnails => tag.is_some_and(|t| sh.tags.contains(t)),
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 enum Job {
@@ -244,6 +319,11 @@ impl Store {
         if let (Some(p), Ok(b)) = (self.shot_path(format!("{}.json", shot.id)), serde_json::to_vec(shot)) {
             let _ = write_safely(&p, &b);
         }
+    }
+
+    /// The stored picture of a capture, if it is on the disk.
+    pub fn file_of(&self, id: &str) -> Option<PathBuf> {
+        self.shot_path(format!("{id}.png")).filter(|p| p.exists())
     }
 
     pub fn picture(&self, id: &str) -> Result<Arc<RgbaImage>, String> {

@@ -22,7 +22,7 @@ Früherer Name: **Bildfang** (bis 0.1). Seit 0.2 heißt alles „Screenshot“, 
 
 ```sh
 cargo build                 # Debug-Build, target/debug/Screenshot
-cargo test                  # 16 Tests, ohne sichtbare Fenster (egui_kittest + wgpu)
+cargo test                  # 20 Tests, ohne sichtbare Fenster (egui_kittest + wgpu)
 sh paket.sh                 # alle Downloads nach dist/, siehe unten
 ./target/debug/Screenshot --screenshot /tmp/bild.png   # Startprobe
 SCREENSHOT_DATA=/tmp/probe ./target/debug/Screenshot   # mit eigenem Datenordner ausprobieren
@@ -64,6 +64,7 @@ wird von `paket.sh` gebraucht und vom Test `export_matches_the_editor` erzeugt.
 | `overlay.rs` | Auswahl von Bereich/Fenster auf einem eingefrorenen Bild aller Bildschirme (je Bildschirm ein Fenster „Screenshot Auswahl n“) |
 | `platform.rs` | Alles mit dem Betriebssystem: Bildschirme, Fenster, Pixel holen, Erlaubnis, Fokus, Teilen-Menü, Ziehen in den Finder (`DragSource`), Öffnen in anderem Programm, Ton. macOS über objc2/CoreGraphics, sonst über `xcap` |
 | `hotkeys.rs` | Globale Tastenkürzel (`global-hotkey`) und das eine Symbol in der Menüleiste mit Menü (`tray-icon`) |
+| `autostart.rs` | „Beim Anmelden starten“: macOS `~/Library/LaunchAgents/local.screenshot.plist`, Windows Registry `HKCU\…\CurrentVersion\Run` (Wert `Screenshot`, über `reg.exe`), Linux `~/.config/autostart/screenshot.desktop`. Der Zustand wird immer vom System gelesen, nicht aus den Einstellungen |
 | `store.rs` | Einstellungen und Aufnahmen auf der Platte, Schreiben im Hintergrund-Thread |
 | `look.rs` | Farben, Schriften, selbst gezeichnete Symbole und Knöpfe, App-Symbol |
 | `sample.rs` | Das ausgedachte Übungsbild vor der ersten Aufnahme |
@@ -81,6 +82,26 @@ wird von `paket.sh` gebraucht und vom Test `export_matches_the_editor` erzeugt.
   die vier Aufnahmearten, „Screenshot öffnen“, „Beenden“. Einzelne Symbole je Aufnahmeart waren
   kurz drin (0.2) und wurden auf Wunsch wieder entfernt.
 - „Bearbeiten“ öffnet eine Kopie in einem einstellbaren Programm, Standard **PhotoCraft**.
+- Rechte Spalte unter „Jetzt aufnehmen“: **Tags** (höchstens `MAX_TAGS` = 15). „+“ legt eins an
+  (Enter bestätigt, Esc bricht ab, Name höchstens 30 Zeichen, keine Doppelten ohne Rücksicht auf
+  Groß/Klein). Ein Tag auf das Bild in der Mitte, eine Vorschau unten oder eine Kachel ziehen
+  vergibt es (egui `DragAndDrop` mit `TagDrag`; `dropped_tag`/`tag_over` prüfen das Loslassen
+  selbst). Klick auf ein Tag wählt es und schaltet auf „Tags“. Rechtsklick: diesem Bild
+  geben/entfernen, Tag löschen. Ein Punkt im Tag heißt: das offene Bild hat es. Gelöschte Tags
+  bleiben am Bild („alte Tags“, als Hinweis gezeigt), sind aber nicht mehr suchbar.
+- Darunter **Anzeige**: Schieber Alles / Tags / Thumbnails (`ViewMode`) und Tag / Woche / Monat /
+  Alles (`Period`: 1, 7, 30 Tage, gemessen an `created`). Gefiltert wird in `store::shown`.
+  „Thumbnails“ zeigt die ersten 16 gefilterten Bilder in der Mitte (4×4) statt des Editors; ein
+  Klick öffnet das Bild und schaltet auf „Tags“ zurück. Auswahl und Filter werden gespeichert.
+- Rechtsklick auf eine Vorschau (Leiste oder Kachel) › „Im Finder anzeigen“ (`open -R`; Windows
+  `explorer /select,`). Gezeigt wird die gespeicherte Aufnahme im Datenordner, also **ohne**
+  Pfeile, Unschärfe und Text; das fertige Bild bekommt man über Herausziehen oder Speichern.
+- Einstellungen › Im Hintergrund › „Beim Anmelden starten (Load on Startup)“. Das System startet
+  das Programm dann mit `--beim-anmelden`; es legt sein Menüleisten-Symbol an und versteckt das
+  Fenster (nur wenn das Symbol da ist und die Aufnahme-Erlaubnis vorliegt). Bei jedem normalen
+  Start wird ein vorhandener Eintrag auf den Ort dieses Programms umgebogen
+  (`autostart::follow_this_copy`), z. B. nach Verschieben oder Update.
+  Achtung beim Ausprobieren: aus `target/debug` eingeschaltet zeigt der Eintrag auf `target/debug`.
 
 ## Daten
 
@@ -88,10 +109,11 @@ wird von `paket.sh` gebraucht und vom Test `export_matches_the_editor` erzeugt.
   `%APPDATA%\Bildfang`, Linux: `~/.local/share/bildfang`). Der Ordner behält absichtlich den alten
   Namen, damit frühere Aufnahmen erhalten bleiben. `SCREENSHOT_DATA` setzt einen anderen Ordner.
   - `einstellungen.json` – `Settings` (Kürzel, Verhalten nach der Aufnahme, feste Bereiche,
-    Programm zum Bearbeiten, Aussehen neuer Markierungen). Unbekannte Felder werden ignoriert,
+    Programm zum Bearbeiten, Aussehen neuer Markierungen, `tags`, `chosen_tag`, `view_mode`,
+    `period`). Unbekannte Felder werden ignoriert,
     fehlende bekommen Standardwerte (`#[serde(default)]`).
   - `Aufnahmen/<id>.png`, `<id>.klein.png` (Vorschau), `<id>.json` (`Shot`: Zeit, Art, Größe,
-    Skalierung, Markierungen). `id` = `JJJJMMTT-HHMMSS-mmm`.
+    Skalierung, Markierungen, `tags`). `id` = `JJJJMMTT-HHMMSS-mmm`.
 - Kopien für andere Programme: `~/Pictures/Screenshot/` (werden nie überschrieben).
 - Zum Herausziehen/Teilen: Temp-Ordner `screenshot-teilen`, beim Start geleert.
 
@@ -108,6 +130,11 @@ wird von `paket.sh` gebraucht und vom Test `export_matches_the_editor` erzeugt.
   Fenster, darum schickt `raw_input_hook` es nach.
 - Bild und JSON einer Aufnahme werden oft gleichzeitig geschrieben: Temp-Dateien hängen `.tmp`
   an den **vollen** Namen an (`write_safely`), sonst gehen Daten verloren.
+- Eingabefelder, die ein Knopf im selben Frame öffnet: **nicht** `clicked_elsewhere()` zum
+  Schließen nehmen, denn der Klick auf den Knopf zählt mit und schließt das Feld sofort
+  (so war es bei „Neues Tag“). Stattdessen `lost_focus()`. Esc nimmt egui dem Feld schon vor allem
+  anderen weg und die Tastatur-Abfrage des Editors schluckt es; deshalb schließt `keyboard()` das
+  Tag-Feld bei Esc. Test: `a_tag_is_made_by_typing` (bedient das Feld wie ein Mensch).
 - Fehlende Zeichen in der Schrift (z. B. „↩“) erscheinen als Kästchen; lieber Wörter nehmen.
 - Das Einstellungsfenster scrollt, wenn das Fenster klein ist; „Fertig“ bleibt immer sichtbar.
 - Crop und Ausschneiden ändern das Grundbild; Rückgängig hält `State { base, marks }` und gilt nur,
@@ -124,6 +151,10 @@ mehrere Bildschirme, die Windows-Version auf einem echten Windows.
 
 ## Versionen
 
+- **0.5.1** – Fehler behoben: „+“ bei Tags öffnete das Eingabefeld nur für einen Augenblick.
+- **0.5.0** – Tags (höchstens 15) auf Bilder ziehen; „Anzeige“: Alles / Tags / Thumbnails und
+  Tag / Woche / Monat / Alles; Rechtsklick auf ein Bild › „Im Finder anzeigen“.
+- **0.4.0** – „Beim Anmelden starten (Load on Startup)“ in den Einstellungen.
 - **0.3.0** – nur noch ein Symbol in der Menüleiste; Universal-Mac-App und Windows-Build; diese Datei.
 - **0.2.0** – Name „Screenshot“; vier Aufnahme-Symbole in der Menüleiste (in 0.3 wieder entfernt).
 - **0.1.x** – „Bildfang“: Aufnahme per Kürzel, Editor mit Pfeil/Unschärfe/Zahl, fester Bereich;
