@@ -1,0 +1,82 @@
+# Builds the downloads for macOS and Windows and puts them on a GitHub release.
+#
+# Runs when a tag like v0.6.0 is pushed: `git tag -a v0.6.0 -m "Screenshot 0.6.0" && git push origin v0.6.0`.
+# The tag has to match `version` in Cargo.toml.
+# "Run workflow" on the Actions page builds the same files without a release (as a download there).
+#
+# Both are built on macOS with paket.sh, the same way as on the developer's Mac:
+# a universal Screenshot.app (Apple chips and Intel, ad-hoc signed) and Screenshot.exe,
+# cross-compiled with MinGW.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag and version agree
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Rust targets and MinGW
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu
+          brew install mingw-w64
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build macOS and Windows
+        run: sh paket.sh
+
+      - name: Check the downloads
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          lipo -info dist/Screenshot.app/Contents/MacOS/Screenshot
+          codesign -v dist/Screenshot.app
+          unzip -l "dist/Screenshot-$version-windows-x64.zip" | grep -q Screenshot.exe
+          ls -l dist/*.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Screenshot-${{ env.VERSION }}
+          path: dist/*.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files="dist/Screenshot-$VERSION-macos.zip dist/Screenshot-$VERSION-windows-x64.zip"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" $files \
+              --title "Screenshot $VERSION" \
+              --generate-notes \
+              --notes "Bedienung: siehe README.md. macOS: Screenshot.app in „Programme“ ziehen, beim ersten Öffnen Rechtsklick › Öffnen (nicht von Apple beglaubigt). Windows: Screenshot.exe entpacken und starten."
+          fi

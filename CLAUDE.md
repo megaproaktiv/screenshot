@@ -47,10 +47,17 @@ wird von `paket.sh` gebraucht und vom Test `export_matches_the_editor` erzeugt.
 
 ### Neue Version veröffentlichen
 
-1. Version in `Cargo.toml` erhöhen, `cargo test`, `sh paket.sh`.
-2. `git commit`, `git tag v<version>`, `git push --follow-tags`.
-3. `gh release create v<version> dist/Screenshot-<version>-*.zip --title … --notes …`
-   (`gh` nimmt den Server aus `git remote -v`; das Repository ist privat).
+Repository: `github.com/megaproaktiv/screenshot` (Remote `origin`).
+
+1. Version in `Cargo.toml` erhöhen, `cargo test`, `sh paket.sh` (lokale Probe).
+2. `git commit`, `git tag -a v<version> -m "Screenshot <version>"`, `git push origin main v<version>`.
+3. Den Rest macht die GitHub Action `.github/workflows/release.yml`: Sie läuft bei jedem Tag
+   `v*` auf `macos-latest`, prüft, dass Tag und `Cargo.toml`-Version gleich sind, installiert
+   die Rust-Ziele und MinGW, ruft `paket.sh` auf und hängt
+   `Screenshot-<version>-macos.zip` und `Screenshot-<version>-windows-x64.zip` an das Release
+   (`gh release create`, Hinweise + automatisch erzeugte Änderungsliste). Gibt es das Release
+   schon, werden die Dateien ersetzt. „Run workflow“ auf der Actions-Seite baut ohne Release.
+   Ohne Action von Hand: `gh release create v<version> dist/Screenshot-<version>-*.zip`.
 
 ## Aufbau (`src/`)
 
@@ -151,6 +158,7 @@ mehrere Bildschirme, die Windows-Version auf einem echten Windows.
 
 ## Versionen
 
+- **0.6.0** – GitHub Action für Releases (macOS + Windows).
 - **0.5.2** – `README.md` mit der Bedienung für Anwender (bei Änderungen an der Bedienung mitpflegen).
 - **0.5.1** – Fehler behoben: „+“ bei Tags öffnete das Eingabefeld nur für einen Augenblick.
 - **0.5.0** – Tags (höchstens 15) auf Bilder ziehen; „Anzeige“: Alles / Tags / Thumbnails und
