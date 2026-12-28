@@ -51,13 +51,18 @@ Repository: `github.com/megaproaktiv/screenshot` (Remote `origin`).
 
 1. Version in `Cargo.toml` erhöhen, `cargo test`, `sh paket.sh` (lokale Probe).
 2. `git commit`, `git tag -a v<version> -m "Screenshot <version>"`, `git push origin main v<version>`.
-3. Den Rest macht die GitHub Action `.github/workflows/release.yml`: Sie läuft bei jedem Tag
-   `v*` auf `macos-latest`, prüft, dass Tag und `Cargo.toml`-Version gleich sind, installiert
-   die Rust-Ziele und MinGW, ruft `paket.sh` auf und hängt
-   `Screenshot-<version>-macos.zip` und `Screenshot-<version>-windows-x64.zip` an das Release
-   (`gh release create`, Hinweise + automatisch erzeugte Änderungsliste). Gibt es das Release
-   schon, werden die Dateien ersetzt. „Run workflow“ auf der Actions-Seite baut ohne Release.
+3. Den Rest macht die GitHub Action `.github/workflows/release.yml` bei jedem Tag `v*`:
+   `check` (Ubuntu) prüft, dass Tag und `Cargo.toml`-Version gleich sind; `macos`
+   (`macos-latest`) ruft `paket.sh macos` auf; `windows` (Ubuntu + `gcc-mingw-w64-x86-64`) ruft
+   `paket.sh windows` auf; `release` hängt `Screenshot-<version>-macos.zip` und
+   `Screenshot-<version>-windows-x64.zip` an das Release (`gh release create`, Hinweise +
+   automatisch erzeugte Änderungsliste). Gibt es das Release schon, werden die Dateien ersetzt.
+   „Run workflow“ auf einem Tag baut dessen Release neu, auf einem Branch nur die Dateien.
    Ohne Action von Hand: `gh release create v<version> dist/Screenshot-<version>-*.zip`.
+   Achtung: Mac-Maschinen bei GitHub sind manchmal knapp. Am 28.12.2026 bekam der Lauf nach
+   15 Minuten keine („not acquired by Runner“); das Release v0.6.0 wurde deshalb von Hand mit den
+   lokal gebauten Dateien angelegt. Der Tag-Push startete die Action damals gar nicht (Tag und
+   neue Workflow-Datei im selben Push); `gh workflow run release.yml --ref v<version>` hilft.
 
 ## Aufbau (`src/`)
 
