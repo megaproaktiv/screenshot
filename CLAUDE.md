@@ -151,6 +151,7 @@ mehrere Bildschirme, die Windows-Version auf einem echten Windows.
 
 ## Versionen
 
+- **0.5.2** – `README.md` mit der Bedienung für Anwender (bei Änderungen an der Bedienung mitpflegen).
 - **0.5.1** – Fehler behoben: „+“ bei Tags öffnete das Eingabefeld nur für einen Augenblick.
 - **0.5.0** – Tags (höchstens 15) auf Bilder ziehen; „Anzeige“: Alles / Tags / Thumbnails und
   Tag / Woche / Monat / Alles; Rechtsklick auf ein Bild › „Im Finder anzeigen“.
